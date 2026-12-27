@@ -1,4 +1,6 @@
+#include <Wire.h>
 #include <LiquidCrystal.h>
+#include <math.h>
 
 // =================================================
 // 1. LCD Shield
@@ -19,94 +21,228 @@ const int IN3 = A3;
 const int IN4 = 2;
 
 // =================================================
-// 3. 红外传感器
-// 白色 = HIGH
-// 黑色 = LOW
+// 3. MPU6050
+// SDA = A4
+// SCL = A5
 // =================================================
-const int IR_LEFT = 12;
-const int IR_RIGHT = 13;
+const byte MPU_ADDR = 0x68;
+
+float gyroXOffset = 0;
+float gyroZOffset = 0;
+
+float pitchDeg = 0;
+float correctedPitch = 0;
+float gyroZRate = 0;
+
+unsigned long lastMPUTime = 0;
 
 // =================================================
-// 4. 速度设置
+// 4. 坡度补偿
+// 原始坡度38.2°，实际约30°
 // =================================================
-const int BASE_SPEED = 80;
+const float PITCH_CORRECTION = 8.2;
+
+// =================================================
+// 5. 速度设置
+// =================================================
+const int BASE_SPEED = 100;
+const int RAMP_SPEED = 220;
 const int TURN_SPEED = 180;
-
-// 停车后恢复循迹时的直行速度
-const int RECOVERY_SPEED = 70;
-
-// 转弯前倒车速度
-const int REVERSE_SPEED = 100;
-
-// 转弯前倒车时间
-const unsigned long REVERSE_TIME = 50;
-
-// =================================================
-// 5. 距离估算参数
-// PWM 130 时约 50 cm/s
-// 需要根据实际测试校准
-// =================================================
-const float SPEED_AT_130 = 50.0;
-
-float totalDistance = 0;
-unsigned long lastDistanceTime = 0;
-
-// =================================================
-// 6. 任务参数
-// =================================================
-const float CHECKPOINT_DISTANCE = 390.0;
-const unsigned long CHECKPOINT_STOP_TIME = 2000;
-
-// =================================================
-// 7. 总时间
-// =================================================
-unsigned long startTime = 0;
-unsigned long finishTime = 0;
-
-bool timerFinished = false;
-
-// =================================================
-// 8. 状态机
-// =================================================
-enum RobotState {
-  FOLLOW_TO_CHECKPOINT,
-  CHECKPOINT_STOP,
-  FOLLOW_AFTER_CHECKPOINT,
-  FINISHED
-};
-
-RobotState state = FOLLOW_TO_CHECKPOINT;
-
-unsigned long stateStartTime = 0;
+const int SLOW_TURN_SPEED = 80;
 
 int currentSpeed = BASE_SPEED;
 
 // =================================================
-// 9. 转弯记忆
-// 0 = 没有正在执行的转弯
-// 1 = 左传感器检测到黑线
-// 2 = 右传感器检测到黑线
+// 6. 坡道检测参数
 // =================================================
-int preparedTurn = 0;
+const float RAMP_ENTER_ANGLE = 8.0;
+const float RAMP_EXIT_ANGLE = 4.0;
+
+const unsigned long RAMP_STABLE_TIME = 100;
+const unsigned long LEVEL_STABLE_TIME = 500;
+
+const unsigned long RAMP_STOP_TIME = 4000;
 
 // =================================================
-// 10. 电机控制
-// 正数 = 前进
-// 负数 = 后退
+// 7. 最大坡度
+// =================================================
+float maxRampAngle = 0;
+
+// =================================================
+// 8. 360度旋转
+// =================================================
+float rotationAngle = 0;
+
+unsigned long lastRotationTime = 0;
+
+const float ROTATION_TARGET = 360.0;
+
+// =================================================
+// 9. 状态机
+// =================================================
+enum RobotState {
+  STRAIGHT,
+  CROSS_RAMP,
+  RAMP_STOP,
+  ROTATE_360,
+  FINISHED
+};
+
+RobotState state = STRAIGHT;
+
+unsigned long stateStartTime = 0;
+
+// =================================================
+// 10. 坡道检测计时
+// =================================================
+unsigned long rampAngleStart = 0;
+unsigned long levelAngleStart = 0;
+
+// =================================================
+// 11. MPU6050读取
+// =================================================
+void readMPU() {
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);
+  Wire.endTransmission(false);
+
+  Wire.requestFrom(MPU_ADDR, 14, true);
+
+  if (Wire.available() < 14) {
+    return;
+  }
+
+  int16_t axRaw = Wire.read() << 8 | Wire.read();
+  int16_t ayRaw = Wire.read() << 8 | Wire.read();
+  int16_t azRaw = Wire.read() << 8 | Wire.read();
+
+  Wire.read();
+  Wire.read();
+
+  int16_t gxRaw = Wire.read() << 8 | Wire.read();
+  int16_t gyRaw = Wire.read() << 8 | Wire.read();
+  int16_t gzRaw = Wire.read() << 8 | Wire.read();
+
+  float ay = ayRaw / 16384.0;
+  float az = azRaw / 16384.0;
+
+  float accelPitch = atan2(ay, az) * 180.0 / PI;
+
+  float gyroX = gxRaw / 131.0 - gyroXOffset;
+
+  gyroZRate = gzRaw / 131.0 - gyroZOffset;
+
+  unsigned long now = micros();
+
+  float dt = 0;
+
+  if (lastMPUTime != 0) {
+    dt = (now - lastMPUTime) / 1000000.0;
+  }
+
+  lastMPUTime = now;
+
+  if (dt > 0 && dt < 0.1) {
+
+    pitchDeg = 0.98 * (pitchDeg + gyroX * dt)
+             + 0.02 * accelPitch;
+
+  } else {
+
+    pitchDeg = accelPitch;
+  }
+
+  // -----------------------------------------------
+  // 坡度补偿
+  // 平地0°保持0°
+  // 正角度减去8.2°
+  // 负角度加上8.2°
+  // -----------------------------------------------
+  if (pitchDeg > 0) {
+
+    correctedPitch = pitchDeg - PITCH_CORRECTION;
+
+    if (correctedPitch < 0) {
+      correctedPitch = 0;
+    }
+
+  } else if (pitchDeg < 0) {
+
+    correctedPitch = pitchDeg + PITCH_CORRECTION;
+
+    if (correctedPitch > 0) {
+      correctedPitch = 0;
+    }
+
+  } else {
+
+    correctedPitch = 0;
+  }
+}
+
+// =================================================
+// 12. MPU6050校准
+// 开机时保持小车静止
+// =================================================
+void calibrateMPU() {
+
+  long gxSum = 0;
+  long gzSum = 0;
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("MPU Calibration");
+
+  for (int i = 0; i < 1000; i++) {
+
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(0x43);
+    Wire.endTransmission(false);
+
+    Wire.requestFrom(MPU_ADDR, 6, true);
+
+    if (Wire.available() >= 6) {
+
+      int16_t gx = Wire.read() << 8 | Wire.read();
+      int16_t gy = Wire.read() << 8 | Wire.read();
+      int16_t gz = Wire.read() << 8 | Wire.read();
+
+      gxSum += gx;
+      gzSum += gz;
+    }
+
+    delay(2);
+  }
+
+  gyroXOffset = (gxSum / 1000.0) / 131.0;
+  gyroZOffset = (gzSum / 1000.0) / 131.0;
+
+  pitchDeg = 0;
+  correctedPitch = 0;
+
+  lastMPUTime = micros();
+}
+
+// =================================================
+// 13. 电机控制
 // =================================================
 void setOneMotor(int speed, int en, int inA, int inB) {
 
   speed = constrain(speed, -255, 255);
 
   if (speed > 0) {
+
     digitalWrite(inA, HIGH);
     digitalWrite(inB, LOW);
-  }
-  else if (speed < 0) {
+
+  } else if (speed < 0) {
+
     digitalWrite(inA, LOW);
     digitalWrite(inB, HIGH);
-  }
-  else {
+
+  } else {
+
     digitalWrite(inA, LOW);
     digitalWrite(inB, LOW);
   }
@@ -121,152 +257,78 @@ void setMotors(int leftSpeed, int rightSpeed) {
 }
 
 void stopMotors() {
+
   setMotors(0, 0);
 }
 
 // =================================================
-// 11. 红外传感器
+// 14. 开始360度旋转
 // =================================================
-bool leftBlack() {
-  return digitalRead(IR_LEFT) == LOW;
-}
+void startRotation() {
 
-bool rightBlack() {
-  return digitalRead(IR_RIGHT) == LOW;
-}
+  rotationAngle = 0;
 
-// =================================================
-// 12. 转弯前倒车
-// 每次新的转弯只执行一次
-// =================================================
-void reverseBeforeTurn() {
+  lastRotationTime = micros();
 
-  setMotors(-REVERSE_SPEED, -REVERSE_SPEED);
-
-  delay(REVERSE_TIME);
-
-  stopMotors();
+  state = ROTATE_360;
+  stateStartTime = millis();
 }
 
 // =================================================
-// 13. 循迹控制
-//
-// 左黑右白：倒车50ms，然后按原程序方向转弯
-// 左白右黑：倒车50ms，然后按原程序方向转弯
-// 两边同色：直行
-//
-// 返回 true：直行
-// 返回 false：转向
+// 15. 原地旋转360度
 // =================================================
-bool lineFollowing() {
+void rotate360() {
 
-  bool L = leftBlack();
-  bool R = rightBlack();
+  unsigned long now = micros();
 
-  // -----------------------------------------------
-  // 左传感器检测到黑线
-  // -----------------------------------------------
-  if (L && !R) {
+  float dt = (now - lastRotationTime) / 1000000.0;
 
-    // 新的左侧转弯，只倒车一次
-    if (preparedTurn != 1) {
+  lastRotationTime = now;
 
-      reverseBeforeTurn();
+  if (dt > 0 && dt < 0.1) {
 
-      preparedTurn = 1;
-    }
-
-    // 保留原来的电机方向
-    setMotors(-TURN_SPEED, TURN_SPEED);
-
-    return false;
+    rotationAngle += abs(gyroZRate) * dt;
   }
 
-  // -----------------------------------------------
-  // 右传感器检测到黑线
-  // -----------------------------------------------
-  else if (!L && R) {
+  // 达到360度
+  if (rotationAngle >= ROTATION_TARGET) {
 
-    // 新的右侧转弯，只倒车一次
-    if (preparedTurn != 2) {
+    stopMotors();
 
-      reverseBeforeTurn();
+    state = FINISHED;
+    stateStartTime = millis();
 
-      preparedTurn = 2;
-    }
-
-    // 保留原来的电机方向
-    setMotors(TURN_SPEED, -TURN_SPEED);
-
-    return false;
-  }
-
-  // -----------------------------------------------
-  // 两边同色
-  // -----------------------------------------------
-  else {
-
-    // 结束当前转弯记忆
-    preparedTurn = 0;
-
-    setMotors(currentSpeed, currentSpeed);
-
-    return true;
-  }
-}
-
-// =================================================
-// 14. 距离计算
-// 只计算直行时间
-// 原地转向和倒车不计算距离
-// =================================================
-void updateDistance(bool movingStraight) {
-
-  unsigned long now = millis();
-
-  if (lastDistanceTime == 0) {
-    lastDistanceTime = now;
     return;
   }
 
-  float dt = (now - lastDistanceTime) / 1000.0;
+  int speed = TURN_SPEED;
 
-  lastDistanceTime = now;
+  // 接近360度减速
+  if (rotationAngle >= 330.0) {
 
-  if (dt <= 0 || dt > 0.2) {
-    return;
+    speed = SLOW_TURN_SPEED;
   }
 
-  if (!movingStraight) {
-    return;
+  // 顺时针原地旋转
+  setMotors(speed, -speed);
+
+  // 15秒超时保护
+  if (millis() - stateStartTime > 15000) {
+
+    stopMotors();
+
+    state = FINISHED;
   }
-
-  float speedCM =
-    SPEED_AT_130 * currentSpeed / 130.0;
-
-  totalDistance += speedCM * dt;
 }
 
 // =================================================
-// 15. 总时间计算
-// =================================================
-unsigned long getElapsedTime() {
-
-  if (timerFinished) {
-    return finishTime / 1000;
-  }
-
-  return (millis() - startTime) / 1000;
-}
-
-// =================================================
-// 16. LCD 显示
+// 16. LCD显示
 // =================================================
 void updateLCD() {
 
   static unsigned long lastLCDTime = 0;
 
-  if (millis() - lastLCDTime < 250) {
+  if (millis() - lastLCDTime < 200) {
     return;
   }
 
@@ -276,50 +338,51 @@ void updateLCD() {
 
   switch (state) {
 
-    case FOLLOW_TO_CHECKPOINT:
-      lcd.print("Follow 390cm    ");
+    case STRAIGHT:
+      lcd.print("Straight        ");
       break;
 
-    case CHECKPOINT_STOP:
-      lcd.print("Stop 2 Seconds  ");
+    case CROSS_RAMP:
+      lcd.print("Crossing Ramp   ");
       break;
 
-    case FOLLOW_AFTER_CHECKPOINT:
-      lcd.print("Final Follow    ");
+    case RAMP_STOP:
+      lcd.print("Ramp Stop 4s    ");
+      break;
+
+    case ROTATE_360:
+      lcd.print("Rotate 360      ");
       break;
 
     case FINISHED:
+
       lcd.print("TASK FINISHED   ");
-      break;
+
+      lcd.setCursor(0, 1);
+
+      lcd.print("MAX PITCH:");
+      lcd.print(maxRampAngle, 1);
+      lcd.print((char)223);
+      lcd.print(" ");
+
+      return;
   }
-
-  unsigned long elapsed = getElapsedTime();
-
-  unsigned long minutes = elapsed / 60;
-  unsigned long seconds = elapsed % 60;
 
   lcd.setCursor(0, 1);
 
-  lcd.print("T:");
+  if (state == ROTATE_360) {
 
-  if (minutes < 10) {
-    lcd.print("0");
+    lcd.print("Angle:");
+    lcd.print(rotationAngle, 0);
+    lcd.print(" deg   ");
+
+  } else {
+
+    lcd.print("Pitch:");
+    lcd.print(correctedPitch, 1);
+    lcd.print((char)223);
+    lcd.print("       ");
   }
-
-  lcd.print(minutes);
-  lcd.print(":");
-
-  if (seconds < 10) {
-    lcd.print("0");
-  }
-
-  lcd.print(seconds);
-
-  lcd.print(" D:");
-
-  lcd.print((int)(totalDistance + 0.5));
-
-  lcd.print("cm ");
 }
 
 // =================================================
@@ -335,30 +398,31 @@ void setup() {
   pinMode(IN3, OUTPUT);
   pinMode(IN4, OUTPUT);
 
-  pinMode(IR_LEFT, INPUT);
-  pinMode(IR_RIGHT, INPUT);
-
   stopMotors();
 
   lcd.begin(16, 2);
   lcd.clear();
 
+  Wire.begin();
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0);
+  Wire.endTransmission();
+
+  delay(500);
+
+  calibrateMPU();
+
+  lcd.clear();
   lcd.setCursor(0, 0);
   lcd.print("Group 39 Ready");
 
-  lcd.setCursor(0, 1);
-  lcd.print("Starting...");
-
   delay(1000);
 
-  totalDistance = 0;
+  maxRampAngle = 0;
 
-  startTime = millis();
-  lastDistanceTime = millis();
-
-  preparedTurn = 0;
-
-  state = FOLLOW_TO_CHECKPOINT;
+  state = STRAIGHT;
   stateStartTime = millis();
 }
 
@@ -367,99 +431,121 @@ void setup() {
 // =================================================
 void loop() {
 
+  readMPU();
+
+  // 记录坡道阶段的最大修正坡度
+  if (state == CROSS_RAMP) {
+
+    float actualPitch = abs(correctedPitch);
+
+    if (actualPitch > maxRampAngle) {
+
+      maxRampAngle = actualPitch;
+    }
+  }
+
   updateLCD();
 
   switch (state) {
 
-    // =============================================
-    // 第一阶段：循迹行驶390cm
-    // =============================================
-    case FOLLOW_TO_CHECKPOINT: {
+    // ---------------------------------------------
+    // 第一阶段：直行
+    // ---------------------------------------------
+    case STRAIGHT: {
 
       currentSpeed = BASE_SPEED;
 
-      bool movingStraight = lineFollowing();
+      setMotors(currentSpeed, currentSpeed);
 
-      updateDistance(movingStraight);
+      if (correctedPitch >= RAMP_ENTER_ANGLE) {
 
-      if (totalDistance >= CHECKPOINT_DISTANCE) {
+        if (rampAngleStart == 0) {
 
-        stopMotors();
+          rampAngleStart = millis();
+        }
 
-        preparedTurn = 0;
+        if (millis() - rampAngleStart >= RAMP_STABLE_TIME) {
 
-        state = CHECKPOINT_STOP;
-        stateStartTime = millis();
+          state = CROSS_RAMP;
+          stateStartTime = millis();
 
-        lastDistanceTime = millis();
+          levelAngleStart = 0;
+        }
+
+      } else {
+
+        rampAngleStart = 0;
       }
 
       break;
     }
 
-    // =============================================
-    // 第二阶段：停车2秒
-    // =============================================
-    case CHECKPOINT_STOP: {
+    // ---------------------------------------------
+    // 第二阶段：上坡加速
+    // ---------------------------------------------
+    case CROSS_RAMP: {
+
+      currentSpeed = RAMP_SPEED;
+
+      setMotors(RAMP_SPEED, RAMP_SPEED);
+
+      // 检测坡顶水平位置
+      if (correctedPitch <= RAMP_EXIT_ANGLE) {
+
+        if (levelAngleStart == 0) {
+
+          levelAngleStart = millis();
+        }
+
+        if (millis() - levelAngleStart >= LEVEL_STABLE_TIME) {
+
+          stopMotors();
+
+          state = RAMP_STOP;
+          stateStartTime = millis();
+
+          levelAngleStart = 0;
+        }
+
+      } else {
+
+        levelAngleStart = 0;
+      }
+
+      break;
+    }
+
+    // ---------------------------------------------
+    // 第三阶段：坡顶停车4秒
+    // ---------------------------------------------
+    case RAMP_STOP: {
 
       stopMotors();
 
-      if (millis() - stateStartTime >= CHECKPOINT_STOP_TIME) {
+      if (millis() - stateStartTime >= RAMP_STOP_TIME) {
 
-        state = FOLLOW_AFTER_CHECKPOINT;
-
-        preparedTurn = 0;
-
-        currentSpeed = RECOVERY_SPEED;
-
-        lastDistanceTime = millis();
+        startRotation();
       }
 
       break;
     }
 
-    // =============================================
-    // 第三阶段：继续循迹
-    // 双黑立即停车
-    // =============================================
-    case FOLLOW_AFTER_CHECKPOINT: {
+    // ---------------------------------------------
+    // 第四阶段：原地旋转360度
+    // ---------------------------------------------
+    case ROTATE_360: {
 
-      bool L = leftBlack();
-      bool R = rightBlack();
-
-      // 双黑直接停车
-      if (L && R) {
-
-        stopMotors();
-
-        preparedTurn = 0;
-
-        finishTime = millis() - startTime;
-        timerFinished = true;
-
-        state = FINISHED;
-      }
-
-      else {
-
-        currentSpeed = BASE_SPEED;
-
-        bool movingStraight = lineFollowing();
-
-        updateDistance(movingStraight);
-      }
+      rotate360();
 
       break;
     }
 
-    // =============================================
-    // 第四阶段：任务完成
-    // =============================================
+    // ---------------------------------------------
+    // 第五阶段：完成
+    // ---------------------------------------------
     case FINISHED: {
 
       stopMotors();
-
-      updateLCD();
 
       break;
     }
